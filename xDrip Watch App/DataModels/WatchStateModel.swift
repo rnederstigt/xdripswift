@@ -1101,7 +1101,15 @@ extension WatchStateModel: WCSessionDelegate {
         let rawMessage = message
         let message = DirectWatchCompatibility.normalized(message)
         DispatchQueue.main.async {
-            if DirectWatchMessages.GrantRequest.isGrantPayload(message) {
+            if DirectWatchTestRequest.isTestPayload(rawMessage) {
+                guard let request = DirectWatchTestRequest(payload: rawMessage) else {
+                    replyHandler([:])
+                    return
+                }
+                replyHandler(self.directWatchCollector.runWatchTest(request) {
+                    self.session === session && session.activationState == .activated
+                })
+            } else if DirectWatchMessages.GrantRequest.isGrantPayload(message) {
                 guard let request = DirectWatchMessages.GrantRequest(payload: message) else {
                     replyHandler([:])
                     return

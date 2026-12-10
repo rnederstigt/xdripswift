@@ -83,6 +83,7 @@ struct DirectWatchSingleLinkSetupView: View {
     let updateStandby: @MainActor (DirectWatchSingleLinkPolicy.StandbyAction) async throws -> Void
     let handoff: (@MainActor (DirectWatchPolicyControls.Direction) async throws -> Void)?
     let liveControls: LiveControls
+    let testing: DirectWatchTestingPhone.Controls?
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(DirectWatchUploadSettings.enabledKey) private var cloudUploadEnabled = false
     @State private var displayedStatus: Status?
@@ -206,7 +207,8 @@ struct DirectWatchSingleLinkSetupView: View {
                             let phase = readStatus().policy.phase
                             let report = phase == .collecting ? liveControls.connectionReport() : nil
                             return (report.map { TextsDirectWatch.singleLinkState($0.connection.state) } ?? phase.title, report?.reportedAt)
-                        }
+                        },
+                        testing: testing
                     )
                 }
             }
@@ -310,6 +312,7 @@ struct DirectWatchDualLinkSetupView: View {
 
     let context: DirectWatchSetupContext
     let diagnostics: Diagnostics
+    let testing: DirectWatchTestingPhone.Controls?
     @State private var selectedOption: Int?
     @State private var savedSetup: DirectWatchSetupContext.SavedSetup?
     @State private var pendingConfirmation: DirectWatchSetupContext.Confirmation?
@@ -403,9 +406,10 @@ struct DirectWatchDualLinkSetupView: View {
 
             Section {
                 NavigationLink(TextsDirectWatch.testingLogs) {
-                    DirectWatchToolsView(diagnostics: diagnostics, availableActions: {
-                        phoneActions(watchCollectionActive: $0).actions
-                    })
+                    DirectWatchToolsView(
+                        diagnostics: diagnostics, availableActions: { phoneActions(watchCollectionActive: $0).actions },
+                        testing: testing
+                    )
                 }
             }
 
@@ -598,6 +602,8 @@ private struct DirectWatchToolsView: View {
     let availableActions: @MainActor (Bool) -> Set<DirectWatchPolicyControls.AvailableAction>
     var syncOverride = Binding(get: { DirectWatchSettings.readingImportBlocked }, set: DirectWatchSettings.blockReadingImport)
     var singleLinkStatus: (@MainActor () -> (title: String, date: Date?))?
+    let testing: DirectWatchTestingPhone.Controls?
+    @State private var statusNow = Date()
     @State private var watchStatus: String?
     @State private var watchStatusDate: Date?
     @State private var phonePaused = false
@@ -647,6 +653,9 @@ private struct DirectWatchToolsView: View {
                 } footer: {
                     Text(TextsDirectWatch.blockPhoneSyncAdvice)
                 }
+            }
+            if let testing {
+                DirectWatchTestingSections(testing: testing, now: statusNow)
             }
             Section(TextsDirectWatch.logs) {
                 Button {
@@ -727,6 +736,7 @@ private struct DirectWatchToolsView: View {
     }
 
     private func reload() {
+        statusNow = .now
         readingSyncBlocked = syncOverride.wrappedValue
         phonePaused = diagnostics?.isPhonePaused() ?? false
         hasLogs = FileManager.default.fileExists(atPath: DirectWatchSettings.receivedLogURL.path)

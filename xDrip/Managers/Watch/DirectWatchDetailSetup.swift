@@ -30,14 +30,31 @@ struct DirectWatchDetailSetup {
     let sectionID: String
     let link: Link?
     let readingStatus: ReadingStatus?
+    private(set) var testing: DirectWatchTestingPhone.Controls?
 
     static func resolve(
         for peripheral: BluetoothPeripheral?, manager: BluetoothPeripheralManaging?,
         deviceName: @autoclosure () -> String, watchManager: WatchManager?
     ) -> Self? {
         guard let peripheral else { return nil }
-        return DirectWatchDexcomSetup.detail(for: peripheral, manager: manager, deviceName: deviceName())
+        var detail = DirectWatchDexcomSetup.detail(for: peripheral, manager: manager, deviceName: deviceName())
             ?? DirectWatchLibreSetup.detail(for: peripheral, manager: manager, watchManager: watchManager)
+        if let watchManager, let link = detail?.link {
+            switch link {
+            case .dualLink(let context, _):
+                detail?.testing = watchManager.watchTesting(for: .dualLink {
+                    guard let saved = context.readSavedSetup(), context.savedOption(saved) != nil else { return nil }
+                    return saved.binding
+                })
+            case .singleLink:
+                if let sensor = peripheral as? DirectWatchSingleLinkSelection.Peripheral {
+                    detail?.testing = watchManager.watchTesting(for: .singleLink(
+                        sensor.objectID, supportsDiscoveryConnectTimeout: sensor is Libre2
+                    ))
+                }
+            }
+        }
+        return detail
     }
 
     @MainActor static func listReadingStatus(

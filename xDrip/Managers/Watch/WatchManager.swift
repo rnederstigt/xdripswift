@@ -48,6 +48,14 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
 
     /// a watch connectivity session instance
     private let session: WCSession
+    @MainActor private lazy var directWatchTesting = DirectWatchTestingPhone(
+        session: session, singleLink: singleLink,
+        activeSensorStartDate: { [weak self] in self?.sensorsAccessor.fetchActiveSensor()?.startDate },
+        logBLEProbe: { [weak self] message in
+            guard let self else { return }
+            trace("Direct to Watch: %{public}@", log: self.log, category: ConstantsLog.categoryWatchManager, type: .info, message)
+        }
+    )
     private var singleLinkRecoveryObserver: AnyCancellable?
 
     // Only the configuration sender's serial queue accesses this transfer. Replace obsolete
@@ -178,6 +186,9 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
         })
         processWatchUpdate(updateTypes: [.status, .bgReadings], forceComplicationUpdate: false)
         directWatchObservers.append(NotificationCenter.default.addObserver(forName: DirectWatchSettings.changed, object: nil, queue: .main) { [weak self] _ in self?.sendDirectWatchConfiguration() })
+        directWatchObservers.append(NotificationCenter.default.addObserver(forName: DirectWatchSettings.statusChanged, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.async { self?.directWatchTesting.refreshWatchBLEProbe() }
+        })
         directWatchObservers.append(NotificationCenter.default.addObserver(forName: DirectWatchUploadSettings.changed, object: nil, queue: .main) { [weak self] _ in
             DirectWatchSettings.advanceRevision()
             self?.sendDirectWatchConfiguration(refreshSingleLink: true)
@@ -274,6 +285,7 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     @MainActor private func retrySingleLinkRevocation() async {
+        directWatchTesting.refreshWatchBLEProbe()
         await singleLink.retrySingleLinkRevocation()
         // Keep the session delegate alive across a retry started from WatchManager.
         withExtendedLifetime(self) {}
@@ -285,6 +297,7 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     @MainActor private func publishDirectWatchConfiguration() {
+        defer { directWatchTesting.refreshWatchBLEProbe() }
         guard session.activationState == .activated else { return }
         let activeSensor = sensorsAccessor.fetchActiveSensor()
         let libreStandbyGeneration = singleLink.confirmedStandbyGeneration(activeSensorID: activeSensor?.id)?.uuidString ?? ""
@@ -391,7 +404,7 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private func receiveDirectWatchPayload(
         _ payload: [String: Any], reply: (([String: Any]) -> Void)? = nil,
-        statusFence: DirectWatchSingleLinkPhoneCoordinator.SingleLinkFence? = nil,
+        statusSource: (fence: DirectWatchSingleLinkPhoneCoordinator.SingleLinkFence, directory: URL?)? = nil,
         contextFence: DirectWatchSingleLinkPhoneCoordinator.SingleLinkFence? = nil
     ) {
         let payload = DirectWatchCompatibility.normalized(payload)
@@ -412,8 +425,13 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
                 UserDefaults.standard.set(String(status.prefix(500)), forKey: DirectWatchSettings.lastStatusKey)
                 UserDefaults.standard.set(Date(), forKey: DirectWatchSettings.lastStatusDateKey)
                 DirectWatchSettings.recordContact()
-                if let statusFence, let report = DirectWatchMessages.SingleLinkStatus.decode(payload, receivedAt: receivedAt) {
-                    self.singleLink.recordConnectionReport(report, fence: statusFence)
+                if let statusSource {
+                    if let report = DirectWatchMessages.SingleLinkStatus.decode(payload, receivedAt: receivedAt) {
+                        self.singleLink.recordConnectionReport(report, fence: statusSource.fence)
+                    }
+                    self.directWatchTesting.receiveLocationReport(
+                        payload, receivedAt: receivedAt, fence: statusSource.fence, directory: statusSource.directory
+                    )
                 }
             }
             if let services = payload[DirectWatchUploadSettings.statusKey] as? [String: [String: Any]] {
@@ -447,6 +465,10 @@ final class WatchManager: NSObject, ObservableObject, @unchecked Sendable {
             }
             self.processWatchUpdate(updateTypes: [.status, .bgReadings], forceComplicationUpdate: false)
         }
+    }
+
+    func watchTesting(for sensor: DirectWatchTestingPhone.SelectedSensor) -> DirectWatchTestingPhone.Controls {
+        .init(sensor: sensor) { [weak self] in self?.directWatchTesting }
     }
 
     // MARK: - overriden functions
@@ -782,12 +804,14 @@ extension WatchManager: WCSessionDelegate {
     func sessionDidBecomeInactive(_: WCSession) {
         singleLink.invalidateWatchSelection()
         singleLink.publishWatchStandbyStatus()
+        DispatchQueue.main.async { [weak self] in self?.directWatchTesting.refreshWatchBLEProbe() }
     }
 
     func sessionDidDeactivate(_: WCSession) {
         singleLink.invalidateWatchSelection()
         session.delegate = self
         activateSessionIfNeeded()
+        DispatchQueue.main.async { [weak self] in self?.directWatchTesting.refreshWatchBLEProbe() }
     }
 
     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
@@ -806,6 +830,7 @@ extension WatchManager: WCSessionDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.processWatchUpdate(updateTypes: [.status, .bgReadings], forceComplicationUpdate: false)
             Task { await self?.retrySingleLinkRevocation() }
+            self?.directWatchTesting.refreshWatchBLEProbe(retryPendingStop: true)
         }
     }
 
@@ -916,8 +941,8 @@ extension WatchManager: WCSessionDelegate {
             }
             return
         }
-        let statusFence = session === self.session ? singleLink.handoffFenceSnapshot() : nil
-        receiveDirectWatchPayload(message, reply: replyHandler, statusFence: statusFence)
+        let statusSource = session === self.session ? (singleLink.handoffFenceSnapshot(), session.watchDirectoryURL) : nil
+        receiveDirectWatchPayload(message, reply: replyHandler, statusSource: statusSource)
     }
 
     func session(_: WCSession, didReceive file: WCSessionFile) {
@@ -949,12 +974,14 @@ extension WatchManager: WCSessionDelegate {
                 self.singleLink.publishSingleLinkSettings()
                 self.processWatchUpdate(updateTypes: [.status, .bgReadings], forceComplicationUpdate: false)
                 Task { await self.retrySingleLinkRevocation() }
+                self.directWatchTesting.refreshWatchBLEProbe(retryPendingStop: true)
             }
         }
     }
 
     func sessionWatchStateDidChange(_: WCSession) {
         singleLink.publishWatchStandbyStatus()
+        DispatchQueue.main.async { [weak self] in self?.directWatchTesting.refreshWatchBLEProbe() }
     }
 }
 

@@ -331,6 +331,15 @@ struct DirectWatchConfiguredRadioRecovery {
     }
     private var singleLinkBlocksConfiguredRadio: Bool { DirectWatchSingleLinkPolicy.blocksConfiguredRadio(watchGrant) }
     private var requestedNotifications = false
+    private lazy var testingRuntime: DirectWatchTestingRuntime = {
+        let runtime = DirectWatchTestingRuntime(logBLEProbe: { [weak self] in self?.log($0) })
+        runtime.locationStatusChanged = { [weak self] in
+            guard let self, self.watchTestingScope != nil else { return }
+            self.sendStatus()
+        }
+        return runtime
+    }()
+
     private let storeURL = DirectWatchCompatibility.collectorStoreURL(in: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
     private let logURL = DirectWatchCompatibility.logURL(in: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
 
@@ -435,6 +444,7 @@ struct DirectWatchConfiguredRadioRecovery {
                            : ConstantsDirectWatch.notificationIDs)
         // Replace any legacy eleven-minute request, or cancel it for the default-off setting.
         updateMissedReadingNotification()
+        refreshWatchTestingScope()
     }
 
     // A single snapshot defines both the on-disk format and rollback after a failed save.
@@ -582,6 +592,7 @@ struct DirectWatchConfiguredRadioRecovery {
         updateMissedReadingNotification()
         log("Watch collection paused=\(isPaused), control=\(control.id)")
         publishCollectionFeedback(previouslyPaused: previouslyPaused)
+        refreshWatchTestingScope()
         return true
     }
 
@@ -641,6 +652,9 @@ struct DirectWatchConfiguredRadioRecovery {
             self?.log(message)
         }) { [weak self] radio, reading in
             self?.acceptSingleLinkReading(reading, from: radio, grantID: id)
+        }
+        if let timeoutControl = radio as? any DirectWatchDiscoveryConnectTimeoutConfigurable {
+            timeoutControl.setDiscoveryConnectTimeout(testingRuntime.discoveryConnectTimeout(for: id))
         }
         var previousConnectionState: DirectWatchSingleLinkConnection.State?
         radio?.onConnectionChange = { [weak self, weak radio] state in
@@ -768,6 +782,7 @@ struct DirectWatchConfiguredRadioRecovery {
                     if !receiveSingleLinkSettings(settings, for: id) { closeSingleLinkSettings(for: id) }
                 }
             )
+            if receipt != nil { refreshWatchTestingScope() }
             return receipt
         case .confirmReturn:
             guard !storageFailed, let watchGrant else { return nil }
@@ -825,7 +840,10 @@ struct DirectWatchConfiguredRadioRecovery {
     func releaseWatchGrant(_ id: DirectWatchPolicyControls.Grant.ID) async -> DirectWatchPolicyControls.Receipt? {
         guard !retiringSingleLinkGrant else { return nil }
         retiringSingleLinkGrant = true
-        defer { retiringSingleLinkGrant = false }
+        defer {
+            retiringSingleLinkGrant = false
+            refreshWatchTestingScope()
+        }
 
         let radio = liveSingleLinkGrant?.id == id ? liveSingleLinkGrant?.radio : nil
         let restart = radio == nil ? coldSingleLinkReturnRecord(for: id) : nil
@@ -839,6 +857,7 @@ struct DirectWatchConfiguredRadioRecovery {
             },
             save: saveWatchGrant,
             release: {
+                refreshWatchTestingScope()
                 updateMissedReadingNotification()
                 if let radio {
                     if let reset = singleLinkReset { _ = await reset.value }
@@ -880,7 +899,10 @@ struct DirectWatchConfiguredRadioRecovery {
     func revokeWatchGrant(_ id: DirectWatchPolicyControls.Grant.ID) async -> DirectWatchPolicyControls.Receipt? {
         guard !retiringSingleLinkGrant else { return nil }
         retiringSingleLinkGrant = true
-        defer { retiringSingleLinkGrant = false }
+        defer {
+            retiringSingleLinkGrant = false
+            refreshWatchTestingScope()
+        }
 
         let radio = liveSingleLinkGrant?.id == id ? liveSingleLinkGrant?.radio : nil
         return await DirectWatchSingleLinkPolicy.receiveRevocation(
@@ -917,6 +939,7 @@ struct DirectWatchConfiguredRadioRecovery {
         stalledReconnectCheck = nil
         liveSingleLinkGrant = nil
         uploadCoordinator.restoreSingleLinkUploads(revision: nil)
+        refreshWatchTestingScope()
     }
 
     private func saveWatchGrant(_ grant: DirectWatchPolicyControls.Grant) -> Bool {
@@ -1058,6 +1081,7 @@ struct DirectWatchConfiguredRadioRecovery {
         if controlChanged && previousConnection == connectionIdentity {
             publishCollectionFeedback(previouslyPaused: previouslyPaused)
         }
+        refreshWatchTestingScope()
         return true
     }
 
@@ -1080,12 +1104,15 @@ struct DirectWatchConfiguredRadioRecovery {
         log("App active, status=\(status)")
         scheduleStalledReconnectCheck(trigger: "foreground")
         if collectionIsEnabled { start() }
+        refreshWatchTestingScope()
+        testingRuntime.foregroundBLEProbe()
         sync()
     }
 
     func background() {
         configuredRadio.background()
         log("App entered background, status=\(status)")
+        testingRuntime.backgroundBLEProbe()
         flushJournal()
     }
 
@@ -1389,6 +1416,7 @@ struct DirectWatchConfiguredRadioRecovery {
             clearNotifications(ConstantsDirectWatch.notificationIDs)
             return false
         }
+        if !reading.isWatchBackfill { testingRuntime.sendBLEProbe(for: watchTestingScope) }
         if ownership.nightscout || ownership.dexcomShare {
             uploadCoordinator.reconcileStagedReadings(in: [reading])
             uploadCoordinator.retryPendingUploads()
@@ -1448,6 +1476,7 @@ struct DirectWatchConfiguredRadioRecovery {
             collectionSessions = previousSessions
             sensorSessionBinding = previousBinding
             storageFailed = true
+            refreshWatchTestingScope()
             return false
         }
         return true
@@ -1474,6 +1503,28 @@ struct DirectWatchConfiguredRadioRecovery {
                                           controlID: collectionControl?.id).payload
     }
 
+    // MARK: - Watch testing
+
+    private var watchTestingScope: DirectWatchTestRequest.Scope? {
+        guard !storageFailed else { return nil }
+        if let grant = activeSingleLink { return retiringSingleLinkGrant ? nil : .singleLink(grant.id) }
+        guard collectionIsEnabled, let configuration, configuredRadio.isValidConfiguration(configuration) else { return nil }
+        let connection = configuration.connectionIdentity
+        let controlID = collectionControl?.connection == connection ? collectionControl?.id : nil
+        return .dualLink(connection: connection, sensorStart: configuration.sensorStartDate, controlID: controlID)
+    }
+
+    private func refreshWatchTestingScope() {
+        testingRuntime.updateCollectionScope(watchTestingScope)
+    }
+
+    func runWatchTest(_ request: DirectWatchTestRequest, isLive: () -> Bool) -> [String: Any] {
+        let timeoutControl = activeSingleLink?.radio as? any DirectWatchDiscoveryConnectTimeoutConfigurable
+        return testingRuntime.run(request, timeoutControl: timeoutControl) {
+            isLive() && watchTestingScope == request.scope
+        }
+    }
+
     // MARK: - Phone sync and diagnostics
 
     func sendStatus(replyHandler: @escaping ([String: Any]) -> Void = { _ in }) {
@@ -1486,6 +1537,9 @@ struct DirectWatchConfiguredRadioRecovery {
         if !retiringSingleLinkGrant, let grant = activeSingleLink {
             let report = DirectWatchMessages.SingleLinkStatus(id: grant.id, connection: grant.radio.connection, reportedAt: .now)
             payload.merge(report.payload, uniquingKeysWith: { _, new in new })
+        }
+        if let scope = watchTestingScope {
+            payload.merge(testingRuntime.locationReport(for: scope).payload, uniquingKeysWith: { _, new in new })
         }
         session.sendMessage(DirectWatchCompatibility.outgoing(payload), replyHandler: replyHandler, errorHandler: nil)
     }

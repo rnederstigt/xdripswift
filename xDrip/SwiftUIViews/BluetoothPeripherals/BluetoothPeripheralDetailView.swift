@@ -93,10 +93,11 @@ struct BluetoothPeripheralDetailView: View {
                         NavigationLink {
                             switch link {
                             case let .dualLink(context, diagnostics):
-                                DirectWatchDualLinkSetupView(context: context, diagnostics: diagnostics)
+                                DirectWatchDualLinkSetupView(context: context, diagnostics: diagnostics, testing: directWatch.testing)
                             case let .singleLink(readStatus, updateStandby, handoff, liveControls):
                                 DirectWatchSingleLinkSetupView(
-                                    readStatus: readStatus, updateStandby: updateStandby, handoff: handoff, liveControls: liveControls
+                                    readStatus: readStatus, updateStandby: updateStandby, handoff: handoff, liveControls: liveControls,
+                                    testing: directWatch.testing
                                 )
                             }
                         } label: {
