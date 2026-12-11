@@ -36,6 +36,13 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
         observeConnection()
         return observedConnection
     }
+    enum RecoveryReset: Equatable, Sendable {
+        case reconnectKnownPeripheral(attempt: UUID, retries: Int)
+        case discover(attempt: UUID, continuingUntil: ContinuousClock.Instant?)
+    }
+
+    var canAdvanceRecovery: (() -> Bool)?
+    var onRecoveryReset: ((RecoveryReset) -> Void)?
     var onConnectionChange: ((DirectWatchSingleLinkConnection.State) -> Void)?
 
     private var observedConnection = DirectWatchSingleLinkConnection(state: .disconnected) {
@@ -139,10 +146,12 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
         return number.doubleValue
     }
 
-    private func startTransmitter(peripheralID: UUID?) {
+    private func startTransmitter(peripheralID: UUID?, recoveryReset: RecoveryReset? = nil) {
+        restoresKnownPeripheral = peripheralID != nil
         hasLoggedDecodedCallback = false
         transmitter = DirectWatchLibre2DiagnosticTransmitter(
-            peripheralID: peripheralID, profile: profile, radio: self, log: log, discoveryConnectTimeout: discoveryConnectTimeout
+            peripheralID: peripheralID, profile: profile, radio: self, log: log,
+            recoveryReset: recoveryReset, discoveryConnectTimeout: discoveryConnectTimeout
         )
     }
 
@@ -150,6 +159,26 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
         discoveryConnectTimeout = timeout
         guard let transmitter else { return }
         transmitter.runOnCentralQueue { transmitter.setDiscoveryConnectTimeout(timeout) }
+    }
+
+    // MARK: - Wake and recovery
+
+    func recheckRecovery(afterRejectedReset reset: RecoveryReset) {
+        guard let transmitter else { return }
+        checkRecovery(from: transmitter, excluding: reset)
+    }
+
+    fileprivate func checkRecovery(
+        from source: DirectWatchLibre2DiagnosticTransmitter, requesting reset: RecoveryReset? = nil,
+        excluding rejected: RecoveryReset? = nil
+    ) {
+        guard transmitter === source, canAdvanceRecovery?() == true else { return }
+        if let reset {
+            onRecoveryReset?(reset)
+        } else {
+            source.runOnCentralQueue { [weak source] in source?.advanceRecovery(excluding: rejected) }
+            observeConnection()
+        }
     }
 
     func handleBluetoothWake(isCurrent: () -> Bool, log: (String) -> Void) async {
@@ -170,64 +199,44 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
             guard isCurrent(), bluetoothIsPoweredOn, let wakeTransmitter, transmitter === wakeTransmitter else { return nil }
             return wakeTransmitter
         }
-        func canRecover() -> Bool { currentTransmitter() != nil }
-        guard var state = await bluetoothWakeState(of: currentTransmitter)?.state, canRecover() else { return }
+        // Authorize each central-queue turn on main and recheck the grant and radio after suspension.
+        func inspect<Result: Sendable>(_ action: @escaping @Sendable (DirectWatchLibre2DiagnosticTransmitter) -> Result) async -> Result? {
+            let result: Result? = await withCheckedContinuation { continuation in
+                guard let source = currentTransmitter() else { return continuation.resume(returning: nil) }
+                source.runOnCentralQueue { [weak source] in
+                    guard let source else { return continuation.resume(returning: nil) }
+                    source.advanceRecovery()
+                    continuation.resume(returning: action(source))
+                }
+            }
+            return currentTransmitter() == nil ? nil : result
+        }
+        guard var state = await inspect({ source in
+            let state = source.wakeState
+            if state == .knownIdle { source.connect() }
+            return state
+        }) else { return }
         if state == .knownIdle {
-            // Stock connect enqueues its own work. Submit it before yielding to a handoff.
-            currentTransmitter()?.connect()
             log("Libre 2 Bluetooth wake: known peripheral connect requested")
-            guard let observed = await bluetoothWakeState(of: currentTransmitter)?.state, canRecover() else { return }
+            guard let observed = await inspect({ $0.wakeState }) else { return }
             state = observed
         }
         if state.isIdle {
             // The stock virtual fallback enters the NFC path. Inspect link activity before requesting BLE discovery.
-            guard let (observed, requestedScan) = await bluetoothWakeState(of: currentTransmitter, scanIfIdle: true),
-                  canRecover() else { return }
-            let action = requestedScan ? "requested" : "skipped"
+            let advertisementName = profile.advertisementName
+            guard let (observed, requested) = await inspect({ source in
+                let state = source.wakeState
+                guard state.isIdle else { return (state, false) }
+                if state == .unknownIdle { source.updateExpectedDeviceName(name: advertisementName) }
+                let requested = source.startFilteredDiscovery()
+                return (source.wakeState, requested)
+            }) else { return }
+            let action = requested ? "requested" : "skipped"
             log("Libre 2 Bluetooth wake: BLE discovery \(action), observed \(observed.rawValue)")
         } else {
             log("Libre 2 Bluetooth wake: observed \(state.rawValue)")
         }
         observeConnection()
-    }
-
-    private enum BluetoothWakeState: String {
-        case connected, connecting, disconnecting, scanning, knownIdle, unknownIdle, unavailable
-
-        var isIdle: Bool { self == .knownIdle || self == .unknownIdle }
-
-        init(transmitter: CGMLibre2Transmitter) {
-            switch transmitter.getConnectionStatus() {
-            case .connected: self = .connected
-            case .connecting: self = .connecting
-            case .disconnecting: self = .disconnecting
-            case .disconnected, nil:
-                if transmitter.isScanning() { self = .scanning }
-                else { self = transmitter.deviceAddress == nil ? .unknownIdle : .knownIdle }
-            @unknown default: self = .unavailable
-            }
-        }
-    }
-
-    private func bluetoothWakeState(
-        of currentTransmitter: () -> DirectWatchLibre2DiagnosticTransmitter?, scanIfIdle: Bool = false
-    ) async -> (state: BluetoothWakeState, requestedScan: Bool)? {
-        let advertisementName = profile.advertisementName
-        return await withCheckedContinuation { continuation in
-            // Authorize and enqueue on main so teardown cannot be queued between them.
-            guard let transmitter = currentTransmitter() else { return continuation.resume(returning: nil) }
-            transmitter.runOnCentralQueue { [weak transmitter] in
-                guard let transmitter else { return continuation.resume(returning: nil) }
-                let state = BluetoothWakeState(transmitter: transmitter)
-                guard scanIfIdle, state.isIdle else {
-                    continuation.resume(returning: (state, false))
-                    return
-                }
-                if state == .unknownIdle { transmitter.updateExpectedDeviceName(name: advertisementName) }
-                let requestedScan = transmitter.startFilteredDiscovery()
-                continuation.resume(returning: (BluetoothWakeState(transmitter: transmitter), requestedScan))
-            }
-        }
     }
 
     /// Capture the sample's transmitter now and deliver its address only while that same source is live.
@@ -249,10 +258,21 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
 
     /// Keep the grant and unlock counter. Confirm the old link is down before replacing the radio.
     func prepareForReset(reconnectingPeripheralID: UUID?) async -> Bool {
+        await prepareForReset(reconnectingPeripheralID: reconnectingPeripheralID, recoveryReset: nil)
+    }
+
+    func prepareForRecoveryReset(_ reset: RecoveryReset) async -> Bool {
+        guard transmitter != nil else { return false }
+        return await prepareForReset(reconnectingPeripheralID: nil, recoveryReset: reset)
+    }
+
+    private func prepareForReset(reconnectingPeripheralID: UUID?, recoveryReset: RecoveryReset?) async -> Bool {
         guard canReset else { return false }
         if transmitter != nil {
             guard await captureStoppedPeripheral(requiresAddress: releasedPeripheral == nil, forReset: true,
-                                                 reconnectingPeripheralID: reconnectingPeripheralID) else { return false }
+                                                 reconnectingPeripheralID: reconnectingPeripheralID,
+                                                 recoveryReset: recoveryReset) else { return false }
+            if recoveryReset != nil { return transmitter == nil }
             if transmitter != nil { return true }
         }
         guard let releasedPeripheral else { return false }
@@ -260,11 +280,39 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
     }
 
     func startAfterReset(reconnectingPeripheralID: UUID?) -> Bool {
+        startAfterReset(reconnectingPeripheralID: reconnectingPeripheralID, recoveryReset: nil)
+    }
+
+    func startAfterRecoveryReset(_ reset: RecoveryReset) -> Bool {
+        startAfterReset(reconnectingPeripheralID: nil, recoveryReset: reset)
+    }
+
+    private func startAfterReset(reconnectingPeripheralID: UUID?, recoveryReset: RecoveryReset?) -> Bool {
+        if let recoveryReset {
+            guard transmitter == nil, retiringTransmitter != nil,
+                  let counter = Self.provisionedCounter(for: profile) else { return false }
+            let peripheralID: UUID?
+            switch recoveryReset {
+            case .reconnectKnownPeripheral:
+                guard let id = releasedPeripheral?.id else { return false }
+                peripheralID = id
+            case .discover:
+                peripheralID = nil
+            }
+            UserDefaults.standard.libreActiveSensorUnlockCount = counter
+            retiringTransmitter = nil
+            bluetoothIsPoweredOn = false
+            updateConnectionState(peripheralID == nil ? .disconnected : .reconnecting, restartsTimer: true)
+            startTransmitter(peripheralID: peripheralID, recoveryReset: recoveryReset)
+            log(peripheralID == nil ? "Libre 2 created FDE3 discovery replacement"
+                : "Libre 2 retired old transmitter and created same-UUID replacement")
+            return true
+        }
         if let transmitter {
             guard bluetoothIsPoweredOn else { return false }
             let revision = connectionRevision
             transmitter.runOnCentralQueue { [weak self, weak transmitter, profile] in
-                guard let transmitter, BluetoothWakeState(transmitter: transmitter) == .unknownIdle else { return }
+                guard let transmitter, transmitter.wakeState == .unknownIdle else { return }
                 transmitter.updateExpectedDeviceName(name: profile.advertisementName)
                 let requestedAt = Date()
                 guard transmitter.startFilteredDiscovery() else { return }
@@ -286,15 +334,23 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
         return true
     }
 
-    private func captureStoppedPeripheral(requiresAddress: Bool, forReset: Bool = false, reconnectingPeripheralID: UUID? = nil) async -> Bool {
-        guard let transmitter, let stopped = await stopTransmitter(requiresAddress: requiresAddress, forReset: forReset,
-                                                                    reconnectingPeripheralID: reconnectingPeripheralID) else { return false }
+    private func captureStoppedPeripheral(
+        requiresAddress: Bool, forReset: Bool = false, reconnectingPeripheralID: UUID? = nil,
+        recoveryReset: RecoveryReset? = nil
+    ) async -> Bool {
+        guard let transmitter, let stopped = await stopTransmitter(
+            requiresAddress: requiresAddress, forReset: forReset, reconnectingPeripheralID: reconnectingPeripheralID,
+            recoveryReset: recoveryReset
+        ) else { return false }
         if case let .stopped(id, hadPeripheral) = stopped, let address = id {
             let service = CBUUID(string: transmitter.getCBUUID_Service())
             var evidence: DirectWatchStoppedPeripheralEvidence? = nil
             // A saved address can exist before CoreBluetooth provides a handle that stock can cancel.
             if hadPeripheral, !UserDefaults.standard.suppressUnLockPayLoad, let counter = Self.provisionedCounter(for: profile) {
                 evidence = DirectWatchStoppedPeripheralEvidence(service: service.data, unlockCounter: counter)
+            }
+            if recoveryReset != nil, evidence == nil, releasedPeripheral?.id == address {
+                evidence = releasedPeripheral?.evidence
             }
             releasedPeripheral = (address, service, evidence)
         }
@@ -353,13 +409,16 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
         case stopped(id: UUID?, hadPeripheral: Bool)
     }
 
-    private func stopTransmitter(requiresAddress: Bool, forReset: Bool = false, reconnectingPeripheralID: UUID? = nil) async -> TransmitterStop? {
+    private func stopTransmitter(
+        requiresAddress: Bool, forReset: Bool = false, reconnectingPeripheralID: UUID? = nil,
+        recoveryReset: RecoveryReset? = nil
+    ) async -> TransmitterStop? {
         guard let transmitter else { return nil }
         let stopped: TransmitterStop? = await withCheckedContinuation { continuation in
             transmitter.runOnCentralQueue { [profile] in
                 let id = transmitter.deviceAddress.flatMap(UUID.init(uuidString:))
                 if let reconnectingPeripheralID {
-                    let state = BluetoothWakeState(transmitter: transmitter)
+                    let state = transmitter.wakeState
                     // A connection can recover while main waits for the Bluetooth queue.
                     guard id == reconnectingPeripheralID, state == .connecting || state == .knownIdle else {
                         continuation.resume(returning: nil)
@@ -371,6 +430,10 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
                     continuation.resume(returning: nil)
                     return
                 }
+                if let recoveryReset, !transmitter.canPrepareReset(recoveryReset) {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 guard !requiresAddress || id != nil else {
                     // With no earlier proof, an overlapping Return needs this radio to remain discoverable for retry.
                     continuation.resume(returning: forReset ? .retainedForDiscovery : nil)
@@ -378,9 +441,9 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
                 }
                 let hadPeripheral = transmitter.getConnectionStatus() != nil
                 // Stock timeouts can restart scanning unless cancelled before forgetting the link.
-                transmitter.cancelDiscoveryConnectTimeout()
                 transmitter.cancelConnectionTimer()
                 transmitter.cancelConnectionSetupTimeout()
+                transmitter.clearWatchRecoveryForRelease()
                 transmitter.prepareForRelease()
                 transmitter.disconnectAndForget()
                 continuation.resume(returning: .stopped(id: id, hadPeripheral: hadPeripheral))
@@ -439,7 +502,7 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
             if transmitter.deviceAddress == nil {
                 transmitter.updateExpectedDeviceName(name: advertisementName)
                 transmitter.startFilteredDiscovery()
-            } else if restoresKnownPeripheral, transmitter.getConnectionStatus() == nil {
+            } else if restoresKnownPeripheral, !transmitter.isKnownPeripheralRebuild, transmitter.getConnectionStatus() == nil {
                 // The stock scan retains exact UUID filtering when retrieval has no handle.
                 transmitter.startFilteredDiscovery()
             }
@@ -453,8 +516,7 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
         isObservingConnection = true
         let revision = connectionRevision
         transmitter.runOnCentralQueue { [weak self, weak transmitter] in
-            let peripheralState = transmitter?.getConnectionStatus()
-            let isScanning = transmitter?.isScanning() == true
+            let wakeState = transmitter?.wakeState ?? .unavailable
             let observedAt = Date()
             DispatchQueue.main.async { [weak self, weak transmitter] in
                 guard let self else { return }
@@ -467,10 +529,12 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
                 // Publishing a change can immediately read connection again to send status.
                 defer { self.isObservingConnection = false }
                 let hasKnownLink = self.restoresKnownPeripheral || self.observedConnection.lastConnectedAt != nil
-                let state: DirectWatchSingleLinkConnection.State = switch (peripheralState, isScanning) {
-                case (.connected, _): .connected
-                case (_, true): .scanning
-                default: hasKnownLink ? .reconnecting : .waiting
+                let state: DirectWatchSingleLinkConnection.State = switch wakeState {
+                case .connected: .connected
+                case .connecting: hasKnownLink ? .reconnecting : .waiting
+                case .scanning: .scanning
+                case .knownIdle, .unknownIdle, .disconnecting: .disconnected
+                case .unavailable: .unavailable
                 }
                 self.updateConnectionState(state, observedAt: observedAt)
             }
@@ -555,30 +619,55 @@ final class DirectWatchLibre2Radio: DirectWatchSingleLinkRadio, DirectWatchSingl
 
 /// Adds Watch discovery and diagnostics on the stock transmitter's central queue.
 final class DirectWatchLibre2DiagnosticTransmitter: CGMLibre2Transmitter {
+    enum WakeState: String, Sendable {
+        case connected, connecting, disconnecting, scanning, knownIdle, unknownIdle, unavailable
+
+        var isIdle: Bool { self == .knownIdle || self == .unknownIdle }
+    }
+
     private enum ConnectionOrigin: String {
         case filteredDiscovery = "FDE3 discovery"
         case knownPeripheralReconnect = "known-peripheral reconnect"
         case unattributed
     }
 
+    typealias RecoveryReset = DirectWatchLibre2Radio.RecoveryReset
+
     private let journalLog: @MainActor @Sendable (String) -> Void
-    private let counterURL: URL
+    let isKnownPeripheralRebuild: Bool
+    private let acceptsRestoration: Bool
+    let advertisementName: String
     private let writeUUID = CBUUID(string: "F001")
-    private(set) weak var discoveryManager: CBCentralManager?
-    private var filteredDiscoveryActive = false
-    private var pendingConnection: (id: UUID, origin: ConnectionOrigin)?
-    let discoveryTimeout: DirectWatchLibre2DiscoveryTimeout
+    private weak var radio: DirectWatchLibre2Radio?
+    private(set) weak var activeCentral: CBCentralManager?
+    private var pendingOrigin: (id: UUID, origin: ConnectionOrigin)?
+    private let counterURL: URL
+    private var discoveryConnectTimeout: DirectWatchTestRequest.DiscoveryConnectTimeout
+    var recovery: DirectWatchLibre2Recovery
+    private var recoveryWake: (at: ContinuousClock.Instant, task: Task<Void, Never>)?
     private var hasLoggedFragment = false
     private var hasLoggedFragmentFailure = false
 
     init(
         peripheralID: UUID?, profile: DirectWatchLibre2Profile, radio: DirectWatchLibre2Radio,
         log: @escaping @MainActor @Sendable (String) -> Void,
+        recoveryReset: RecoveryReset?,
         discoveryConnectTimeout: DirectWatchTestRequest.DiscoveryConnectTimeout
     ) {
         journalLog = log
+        advertisementName = profile.advertisementName
         counterURL = DirectWatchLibre2Radio.counterURL(for: profile)
-        discoveryTimeout = .init(selection: discoveryConnectTimeout)
+        let startup: (phase: DirectWatchLibre2Recovery.Phase, retries: Int?, restores: Bool) = switch recoveryReset {
+        case nil: (.idle, nil, true)
+        case .reconnectKnownPeripheral(_, let retries)?: (.idle, retries, true)
+        case .discover(_, let until)?:
+            (until.map { .discovery(DirectWatchLibre2Recovery.Discovery(endsAt: $0)) } ?? .awaitingDiscovery(retryAt: nil), nil, false)
+        }
+        recovery = DirectWatchLibre2Recovery(phase: startup.phase, resumingRetries: startup.retries)
+        isKnownPeripheralRebuild = startup.retries != nil
+        acceptsRestoration = startup.restores
+        self.discoveryConnectTimeout = discoveryConnectTimeout
+        self.radio = radio
         super.init(
             address: peripheralID?.uuidString, name: nil, bluetoothTransmitterDelegate: radio, cGMLibre2TransmitterDelegate: radio,
             sensorSerialNumber: profile.binding.deviceID, cGMTransmitterDelegate: radio,
@@ -595,116 +684,545 @@ final class DirectWatchLibre2DiagnosticTransmitter: CGMLibre2Transmitter {
         } catch { return false }
     }
 
+    func setDiscoveryConnectTimeout(_ timeout: DirectWatchTestRequest.DiscoveryConnectTimeout) {
+        assertOnCentral()
+        discoveryConnectTimeout = timeout
+    }
+
+    var knownRecovery: DirectWatchLibre2Recovery.KnownAttempt? {
+        guard case .saved(let saved) = recovery.phase else { return nil }
+        return saved
+    }
+
+    var discovery: DirectWatchLibre2Recovery.Discovery? {
+        guard case .discovery(let discovery) = recovery.phase else { return nil }
+        return discovery
+    }
+
+    var hasDiscoveryWindow: Bool {
+        if case .awaitingDiscovery = recovery.phase { return true }
+        return discovery?.endsAt != nil
+    }
+
+    override func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central.delegate === self, activeCentral == nil || central === activeCentral else { return }
+        let hadFilteredActivity = hasFilteredActivity
+        if recovery.cancelledCandidate?.central !== central { recovery.cancelledCandidate = nil }
+        if central.state != .poweredOn {
+            if !hasDiscoveryWindow { recovery.cancelledCandidate?.checks = nil }
+            if let knownRecovery, case .pending = knownRecovery.phase {
+                // A new power-on request gets its own deadline at the same place in the retry sequence.
+                recovery.resumingRetries = knownRecovery.retries
+                recovery.phase = .idle
+            }
+        }
+        let canReadmitSavedPeripheral = central.state == .poweredOn && recovery.cancelledCandidate.map {
+            $0.checks == nil && deviceAddress == $0.peripheral.identifier.uuidString
+        } == true
+        activeCentral = central
+        if !hasDiscoveryWindow { clearPendingConnection() }
+        if central.state == .poweredOn, isCancellingConnection || (hasDiscoveryWindow && deviceAddress != nil) {
+            // Stock power-on retrieves and connects the active address immediately.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.radio?.deviceDidUpdateBluetoothState(state: .poweredOn, bluetoothTransmitter: self)
+            }
+        } else {
+            super.centralManagerDidUpdateState(central)
+            if !hadFilteredActivity, central.state == .poweredOn {
+                observeKnownConnectionRequest()
+                if let retries = recovery.resumingRetries, getConnectionStatus() == nil, let id = peripheralID {
+                    recovery.phase = .saved(DirectWatchLibre2Recovery.KnownAttempt(peripheralID: id, retries: retries, phase: .unavailableHandle))
+                }
+            }
+        }
+        if isKnownPeripheralRebuild, central.state == .poweredOn {
+            enqueueLog(getConnectionStatus() == nil ? "BLE same-UUID rebuild has no peripheral after stock retrieval"
+                       : "BLE same-UUID rebuild has known peripheral after stock retrieval")
+        }
+        if canReadmitSavedPeripheral, getConnectionStatus() != nil { recovery.cancelledCandidate = nil }
+        requestRecoveryCheck()
+        scheduleRecoveryCheck()
+    }
+
+    override func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        guard central.delegate === self, activeCentral == nil || central === activeCentral else { return }
+        activeCentral = central
+        guard acceptsRestoration else {
+            // Automatic discovery must admit the configured advertisement before using any UUID.
+            central.stopScan()
+            let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+            for peripheral in restored { central.cancelPeripheralConnection(peripheral) }
+            requestRecoveryCheck()
+            return
+        }
+        clearPendingConnection()
+        super.centralManager(central, willRestoreState: dict)
+        observeKnownConnectionRequest()
+        requestRecoveryCheck()
+    }
+
+    private func clearPendingConnection() {
+        pendingOrigin = nil
+        if let discovery {
+            recovery.phase = discovery.endsAt.map { .discovery(DirectWatchLibre2Recovery.Discovery(endsAt: $0)) } ?? .idle
+        }
+    }
+
+    var wakeState: WakeState {
+        guard isBluetoothAvailable else { return .unavailable }
+        if isCancellingConnection { return .disconnecting }
+        switch getConnectionStatus() {
+        case .connected: return .connected
+        case .connecting: return .connecting
+        case .disconnecting: return .disconnecting
+        case .disconnected, nil:
+            if isScanning() { return .scanning }
+            if discovery?.candidate != nil { return .connecting }
+            if case .pending? = knownRecovery?.phase { return .connecting }
+            return deviceAddress == nil ? .unknownIdle : .knownIdle
+        @unknown default: return .unavailable
+        }
+    }
+
+    private var hasFilteredActivity: Bool {
+        discovery?.attributesScan == true || pendingOrigin?.origin == .filteredDiscovery
+            || discovery?.candidate != nil || isCancellingFilteredConnection
+    }
+
+    private var isCancellingConnection: Bool {
+        cancellingKnownPeripheralID != nil || isCancellingFilteredConnection
+    }
+
+    private var isCancellingFilteredConnection: Bool {
+        recovery.cancelledCandidate?.checks != nil
+    }
+
+    var isBluetoothAvailable: Bool {
+        activeCentral?.delegate === self && activeCentral?.state == .poweredOn
+    }
+
+    var peripheralID: UUID? { deviceAddress.flatMap(UUID.init(uuidString:)) }
+
+    private func ownsPeripheral(_ peripheral: CBPeripheral) -> Bool {
+        peripheral.delegate === self && deviceAddress == peripheral.identifier.uuidString
+    }
+
+    // MARK: - Recovery deadlines
+
+    func advanceRecovery(excluding rejected: RecoveryReset? = nil) {
+        assertOnCentral()
+        guard let central = activeCentral, isBluetoothAvailable else { return }
+        let now = ContinuousClock.now
+        defer { scheduleRecoveryCheck() }
+        func requestReadyReplacement() {
+            if let reset = readyReplacement(at: now), reset != rejected { requestRecoveryCheck(reset) }
+        }
+
+        if let knownRecovery {
+            advanceKnownConnection(knownRecovery, on: central, at: now)
+            requestReadyReplacement()
+        } else if let cancellation = recovery.cancelledCandidate, cancellation.checks != nil {
+            guard hasDiscoveryWindow else { return }
+            if cancellation.peripheral.state == .disconnected {
+                finishFilteredCancellation(on: central, peripheral: cancellation.peripheral)
+            } else {
+                recovery.cancelledCandidate?.checks?.recordCheck(at: now)
+                requestReadyReplacement()
+            }
+        } else if let candidate = discovery?.candidate, connectionDeadlineReached(at: now) {
+            guard hasDiscoveryWindow || candidate.peripheral.state != .connected else { return }
+            finishConnectionTimeout(forgetDeviceOnTimeout: candidate.forgetDeviceOnTimeout)
+        } else if hasDiscoveryWindow {
+            continueFilteredDiscovery(at: now)
+        }
+    }
+
+    private func scheduleRecoveryCheck() {
+        let next = isBluetoothAvailable ? nextRecoveryCheck : nil
+        guard recoveryWake?.at != next else { return }
+        recoveryWake?.task.cancel()
+        recoveryWake = nil
+        guard let next else { return }
+        recoveryWake = (next, Task { [weak self] in
+            do { try await ContinuousClock().sleep(until: next) } catch { return }
+            self?.requestRecoveryCheck()
+        })
+    }
+
+    private var connectionDeadline: ContinuousClock.Instant? {
+        if case .pending(let deadline)? = knownRecovery?.phase { return deadline }
+        let windowEnd = discovery?.endsAt
+        guard let candidateEnd = discovery?.candidate?.deadline else { return windowEnd }
+        return windowEnd.map { min($0, candidateEnd) } ?? candidateEnd
+    }
+
+    private var nextRecoveryCheck: ContinuousClock.Instant? {
+        if let knownRecovery {
+            switch knownRecovery.phase {
+            case .pending: return connectionDeadline
+            case .cancelling(let checks): return checks.nextAt
+            case .unavailableHandle: return nil
+            }
+        }
+        if let checks = recovery.cancelledCandidate?.checks { return !hasDiscoveryWindow ? nil : checks.nextAt }
+        if let connectionDeadline { return connectionDeadline }
+        if case .awaitingDiscovery(let retry) = recovery.phase { return retry }
+        return nil
+    }
+
+    private func requestRecoveryCheck(_ reset: RecoveryReset? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.radio?.checkRecovery(from: self, requesting: reset)
+        }
+    }
+
+    // MARK: - Saved-peripheral recovery
+
+    override func connect() {
+        // Stock queues the UUID lookup. Inspect its result only after that queue turn.
+        runOnCentralQueue { [weak self] in self?.requestKnownConnection() }
+    }
+
+    private func requestKnownConnection() {
+        guard isBluetoothAvailable, knownRecovery == nil, !hasFilteredActivity, !hasDiscoveryWindow,
+              let id = peripheralID else { return }
+        if let cancelled = recovery.cancelledCandidate, cancelled.peripheral.identifier == id {
+            guard cancelled.peripheral.state == .disconnected else { return }
+            recovery.cancelledCandidate = nil
+        }
+        clearPendingConnection()
+        super.connect()
+        runOnCentralQueue(after: 0) { [weak self] in
+            guard let self, self.isBluetoothAvailable, self.deviceAddress == id.uuidString else { return }
+            self.observeKnownConnectionRequest()
+            self.scheduleRecoveryCheck()
+        }
+    }
+
+    override func reconnectAfterDisconnect(_ central: CBCentralManager) {
+        if central === activeCentral, let id = peripheralID, isBluetoothAvailable, !hasFilteredActivity,
+           !central.isScanning, getConnectionStatus() == .disconnected, knownRecovery == nil {
+            trackKnownConnection(id, retries: recovery.resumingRetries ?? 0)
+        }
+        super.reconnectAfterDisconnect(central)
+    }
+
+    private func observeKnownConnectionRequest() {
+        guard knownRecovery == nil, isBluetoothAvailable, !hasFilteredActivity, !hasDiscoveryWindow, !isScanning(),
+              let id = peripheralID else { return }
+        let state = getConnectionStatus()
+        // The restored request has no reported age. Stock retrieval can submit before the state becomes connecting.
+        if state == .connecting || state == .disconnected || state == .disconnecting {
+            trackKnownConnection(id, retries: recovery.resumingRetries ?? 0)
+        }
+    }
+
+    private func trackKnownConnection(_ peripheralID: UUID, retries: Int) {
+        recovery.resumingRetries = nil
+        let phase = DirectWatchLibre2Recovery.KnownAttempt.Phase.pending(until: .now + .seconds(120))
+        recovery.phase = .saved(DirectWatchLibre2Recovery.KnownAttempt(peripheralID: peripheralID, retries: retries, phase: phase))
+        pendingOrigin = (peripheralID, .knownPeripheralReconnect)
+        scheduleRecoveryCheck()
+    }
+
+    private func advanceKnownConnection(_ current: DirectWatchLibre2Recovery.KnownAttempt, on central: CBCentralManager, at now: ContinuousClock.Instant) {
+        guard peripheralID == current.peripheralID else { return }
+        let state = getConnectionStatus()
+        switch current.phase {
+        case .pending(let deadline):
+            if state == .connected {
+                recovery.phase = .idle
+                return
+            }
+            guard now >= deadline else { return }
+            enqueueLog("BLE known-peripheral request reached 120 seconds; cancelling attempt \(current.retries + 1)")
+            cancelKnownConnection(current)
+        case .cancelling(var checks) where state != .disconnected:
+            checks.recordCheck(at: now)
+            var saved = current
+            saved.phase = .cancelling(checks)
+            recovery.phase = .saved(saved)
+        case .cancelling where current.retries < 2:
+            trackKnownConnection(current.peripheralID, retries: current.retries + 1)
+            super.reconnectAfterDisconnect(central)
+            enqueueLog("BLE known-peripheral request submitted on existing manager")
+        case .unavailableHandle:
+            switch state {
+            case .connected: recovery.phase = .idle
+            case .connecting, .disconnected:
+                trackKnownConnection(current.peripheralID, retries: current.retries)
+                if state == .disconnected { super.reconnectAfterDisconnect(central) }
+            case .disconnecting: cancelKnownConnection(current)
+            default: break
+            }
+        case .cancelling:
+            break
+        }
+    }
+
+    private func cancelKnownConnection(_ attempt: DirectWatchLibre2Recovery.KnownAttempt) {
+        var saved = attempt
+        saved.phase = .cancelling(.init())
+        recovery.phase = .saved(saved)
+        cancelConnectionTimer()
+        cancelConnectionSetupTimeout()
+        disconnect()
+        requestRecoveryCheck()
+    }
+
+    private var cancellingKnownPeripheralID: UUID? {
+        guard let knownRecovery, case .cancelling = knownRecovery.phase else { return nil }
+        return knownRecovery.peripheralID
+    }
+
+    // MARK: - FDE3 discovery and candidate cancellation
+
     /// Returns true when the stock central receives a service-filtered scan request.
     @discardableResult
     func startFilteredDiscovery() -> Bool {
         assertOnCentral()
-        guard let discoveryManager, discoveryManager.delegate === self,
-              discoveryManager.state == .poweredOn, !discoveryManager.isScanning else { return false }
+        guard knownRecovery == nil, discovery?.candidate == nil, !isCancellingFilteredConnection,
+              let activeCentral, isBluetoothAvailable, !activeCentral.isScanning else { return false }
         let connectionStatus = getConnectionStatus()
         guard connectionStatus == nil || connectionStatus == .disconnected else { return false }
+        if hasDiscoveryWindow {
+            guard deviceAddress == nil else { return false }
+            updateExpectedDeviceName(name: advertisementName)
+        }
         let service = getCBUUID_Service()
-        cancelDiscoveryConnectTimeout()
         // A retained handle can still get a callback from an earlier request.
-        filteredDiscoveryActive = pendingConnection == nil || connectionStatus == nil
-        pendingConnection = nil
-        discoveryTimeout.scanSubmitted = true
-        discoveryManager.scanForPeripherals(withServices: [CBUUID(string: service)], options: scanOptions())
+        var discovery = self.discovery ?? DirectWatchLibre2Recovery.Discovery()
+        discovery.attributesScan = pendingOrigin == nil || connectionStatus == nil
+        pendingOrigin = nil
+        activeCentral.scanForPeripherals(withServices: [CBUUID(string: service)], options: scanOptions())
+        if case .awaitingDiscovery = recovery.phase {
+            discovery.endsAt = .now + .seconds(6 * 60)
+            enqueueLog("BLE FDE3 recovery window started")
+        }
+        recovery.phase = .discovery(discovery)
+        scheduleRecoveryCheck()
         enqueueLog("BLE discovery submitted for \(service)")
         return true
-    }
-
-    override func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        discoveryManager = central
-        resetDiscoveryTracking()
-        super.centralManagerDidUpdateState(central)
-    }
-
-    override func connect() {
-        // The stock UUID lookup and its connection request are private to the base class.
-        runOnCentralQueue { [weak self] in
-            guard let self else { return }
-            self.cancelDiscoveryConnectTimeout()
-            self.clearConnectionOrigin()
-            if let id = self.deviceAddress.flatMap(UUID.init(uuidString:)) {
-                if self.discoveryTimeout.expiredCandidate?.identifier == id { self.discoveryTimeout.expiredCandidate = nil }
-                self.pendingConnection = (id, .unattributed)
-            }
-        }
-        super.connect()
-    }
-
-    override func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-        resetDiscoveryTracking()
-        super.centralManager(central, willRestoreState: dict)
-    }
-
-    private func resetDiscoveryTracking() {
-        discoveryTimeout.scanSubmitted = false
-        discoveryTimeout.expiredCandidate = nil
-        cancelDiscoveryConnectTimeout()
-        clearConnectionOrigin()
-    }
-
-    private func clearConnectionOrigin() {
-        filteredDiscoveryActive = false
-        pendingConnection = nil
-    }
-
-    func ownsPeripheral(_ peripheral: CBPeripheral) -> Bool {
-        peripheral.delegate === self && deviceAddress == peripheral.identifier.uuidString
     }
 
     override func centralManager(
         _ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber
     ) {
-        let isFDE3Scan = discoveryTimeout.scanSubmitted && central === discoveryManager && central.isScanning
-        let needsConnect = peripheral.state == .disconnected
-        let wasExpired = peripheral === discoveryTimeout.expiredCandidate
-        if wasExpired {
-            // Wait for cancellation before accepting another request for the same candidate.
-            guard isFDE3Scan, needsConnect else { return }
-            discoveryTimeout.expiredCandidate = nil
+        guard central.delegate === self else { return }
+        if recovery.cancelledCandidate?.central === central, !central.isScanning { return }
+        let wasScanning = discovery != nil && central === activeCentral && central.isScanning
+        if hasDiscoveryWindow {
+            guard wasScanning, !isCancellingConnection else { return }
+            if let end = discovery?.endsAt, ContinuousClock.now >= end {
+                requestRecoveryCheck()
+                return
+            }
+            let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
+            guard name?.caseInsensitiveCompare(advertisementName) == .orderedSame else { return }
         }
+        let canAttributeDiscovery = discovery?.attributesScan == true && wasScanning
         let connectionStatus = getConnectionStatus()
-        let mayAccept = filteredDiscoveryActive && isFDE3Scan && pendingConnection == nil
+        let needsConnect = peripheral.state == .disconnected
+        let canReadmit = wasScanning
             && (connectionStatus == nil || connectionStatus == .disconnected)
             && (needsConnect || peripheral.state == .connected)
-        let timeout = discoveryTimeout.selection
-        let attemptID = isFDE3Scan && needsConnect && timeout != .standard
-            ? armDiscoveryConnectTimeout(for: peripheral, timeout: timeout) : nil
+        if hasDiscoveryWindow, !canReadmit { return }
+        let mayAttribute = canAttributeDiscovery && canReadmit && pendingOrigin == nil
+        let previousCancellation = isCancelledFilteredConnection(on: central, peripheral: peripheral)
+            ? recovery.cancelledCandidate : nil
+        if let previousCancellation {
+            guard previousCancellation.checks == nil, needsConnect, canReadmit, central.state == .poweredOn else { return }
+            // Stock synchronously validates the name or saved UUID before any inline didConnect.
+            recovery.cancelledCandidate = nil
+        }
         // Stock can call didConnect inline. Arm provisionally and let that callback validate and consume the marker.
-        if mayAccept { pendingConnection = (peripheral.identifier, .filteredDiscovery) }
+        if mayAttribute { pendingOrigin = (peripheral.identifier, .filteredDiscovery) }
+        // Stock's timer also fires at five seconds. Keep the candidate deadline if stock cancels its timer on disconnect.
+        let deadline = ContinuousClock.now + .seconds(discoveryConnectTimeout.rawValue)
+        let forgetDeviceOnTimeout = deviceAddress != peripheral.identifier.uuidString
         super.centralManager(central, didDiscover: peripheral, advertisementData: advertisementData, rssi: RSSI)
-        if isFDE3Scan, !central.isScanning {
-            discoveryTimeout.scanSubmitted = false
-            filteredDiscoveryActive = false
+        let selected = wasScanning && !central.isScanning && ownsPeripheral(peripheral)
+        // A stock connect started by the filtered scan owns the timer even when its origin is ambiguous.
+        if selected, needsConnect {
+            enqueueLog("BLE FDE3 connection requested, timeout=\(discoveryConnectTimeout.rawValue) seconds")
+            var discovery = self.discovery ?? DirectWatchLibre2Recovery.Discovery()
+            discovery.attributesScan = false
+            discovery.candidate = DirectWatchLibre2Recovery.Candidate(
+                peripheral: peripheral, deadline: deadline, forgetDeviceOnTimeout: forgetDeviceOnTimeout
+            )
+            recovery.phase = .discovery(discovery)
+            scheduleRecoveryCheck()
+        } else if canAttributeDiscovery, !central.isScanning, var discovery = self.discovery {
+            discovery.attributesScan = false
+            recovery.phase = .discovery(discovery)
         }
-        if mayAccept, central.isScanning || !ownsPeripheral(peripheral) { pendingConnection = nil }
-        let admitted = isFDE3Scan && !central.isScanning && ownsPeripheral(peripheral)
-        if wasExpired, !admitted { discoveryTimeout.expiredCandidate = peripheral }
-        if admitted, needsConnect {
-            enqueueLog("BLE FDE3 connection requested, timeout=\(timeout.rawValue) seconds")
-        }
-        finishDiscoveryAdmission(attemptID, admitted: admitted, on: central)
-    }
-
-    private func recordKnownReconnect(on central: CBCentralManager, id: UUID) {
-        guard central === discoveryManager, central.delegate === self, central.state == .poweredOn,
-              !central.isScanning, getConnectionStatus() == .disconnected, deviceAddress == id.uuidString else { return }
-        pendingConnection = (id, .knownPeripheralReconnect)
-    }
-
-    override func reconnectAfterDisconnect(_ central: CBCentralManager) {
-        // Stock reconnects its retained peripheral, which can differ from the disconnect callback's peripheral.
-        if let id = deviceAddress.flatMap(UUID.init(uuidString:)) { recordKnownReconnect(on: central, id: id) }
-        super.reconnectAfterDisconnect(central)
+        if !selected, mayAttribute { pendingOrigin = nil }
+        if !selected, recovery.cancelledCandidate == nil { recovery.cancelledCandidate = previousCancellation }
     }
 
     override func stopConnectAndRestartScanning(forgetDeviceOnTimeout: Bool) {
-        cancelDiscoveryConnectTimeout()
-        clearConnectionOrigin()
-        super.stopConnectAndRestartScanning(forgetDeviceOnTimeout: forgetDeviceOnTimeout)
+        if let deadline = discovery?.candidate?.deadline, ContinuousClock.now < deadline {
+            scheduleRecoveryCheck()
+            return
+        }
+        finishConnectionTimeout(forgetDeviceOnTimeout: forgetDeviceOnTimeout)
+    }
+
+    private func finishConnectionTimeout(forgetDeviceOnTimeout: Bool, lateCandidate: CBPeripheral? = nil) {
+        cancelConnectionTimer()
+        var isFilteredTimeout = false
+        if let peripheral = discovery?.candidate?.peripheral ?? lateCandidate, ownsPeripheral(peripheral),
+           let central = activeCentral, isBluetoothAvailable {
+            recovery.cancelledCandidate = DirectWatchLibre2Recovery.CancelledCandidate(
+                central: central, peripheral: peripheral,
+                checks: hasDiscoveryWindow && peripheral.state != .disconnected ? .init() : nil
+            )
+            isFilteredTimeout = true
+            enqueueLog("BLE FDE3 connection timed out; cancelling before discovery")
+        }
+        clearPendingConnection()
+        super.stopConnectAndRestartScanning(forgetDeviceOnTimeout: hasDiscoveryWindow || forgetDeviceOnTimeout)
+        if isFilteredTimeout, hasDiscoveryWindow, !isCancellingFilteredConnection { continueFilteredDiscovery(afterCancellation: true) }
+        scheduleRecoveryCheck()
+    }
+
+    private func isCancelledFilteredConnection(on central: CBCentralManager, peripheral: CBPeripheral) -> Bool {
+        recovery.cancelledCandidate?.central === central && recovery.cancelledCandidate?.peripheral === peripheral
+    }
+
+    private func finishFilteredCancellation(on central: CBCentralManager, peripheral: CBPeripheral) {
+        guard isCancellingFilteredConnection, peripheral.state == .disconnected else { return }
+        recovery.cancelledCandidate?.checks = nil
+        if hasDiscoveryWindow, central === activeCentral, discovery?.candidate == nil { continueFilteredDiscovery(afterCancellation: true) }
+        scheduleRecoveryCheck()
+        requestRecoveryCheck()
+    }
+
+    func clearWatchRecoveryForRelease() {
+        assertOnCentral()
+        recoveryWake?.task.cancel()
+        recoveryWake = nil
+        clearCancelledCandidate()
+        recovery = DirectWatchLibre2Recovery(phase: .idle)
+        pendingOrigin = nil
+    }
+
+    // MARK: - Core Bluetooth connection callbacks
+
+    private func connectionDeadlineReached(at instant: ContinuousClock.Instant) -> Bool {
+        connectionDeadline.map { instant >= $0 } ?? false
+    }
+
+    private func clearCancelledCandidate() {
+        if let peripheral = recovery.cancelledCandidate?.peripheral, peripheral.delegate === self {
+            peripheral.delegate = nil
+        }
+        recovery.cancelledCandidate = nil
+    }
+
+    override func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard central.delegate === self else { return }
+        if cancellingKnownPeripheralID == peripheral.identifier {
+            if peripheral.state == .connected, ownsPeripheral(peripheral) {
+                disconnect()
+                enqueueLog("BLE ignored late connection for cancelled known-peripheral attempt")
+            }
+            requestRecoveryCheck()
+            return
+        }
+        if isCancelledFilteredConnection(on: central, peripheral: peripheral) {
+            if central.state == .poweredOn, peripheral.state == .connected {
+                if hasDiscoveryWindow {
+                    central.stopScan()
+                    if !isCancellingFilteredConnection { recovery.cancelledCandidate?.checks = .init() }
+                }
+                central.cancelPeripheralConnection(peripheral)
+                enqueueLog("BLE ignored late connection for cancelled FDE3 attempt")
+                requestRecoveryCheck()
+                scheduleRecoveryCheck()
+            }
+            return
+        }
+        let state = peripheral.state
+        if !acceptsRestoration, !ownsPeripheral(peripheral) {
+            if state == .connected { central.cancelPeripheralConnection(peripheral) }
+            return
+        }
+        if knownRecovery != nil || !acceptsRestoration {
+            guard central === activeCentral, state == .connected, ownsPeripheral(peripheral) else { return }
+        }
+        let now = ContinuousClock.now
+        if (hasDiscoveryWindow || discovery?.candidate != nil),
+           connectionDeadlineReached(at: now) {
+            finishConnectionTimeout(forgetDeviceOnTimeout: true, lateCandidate: peripheral)
+            requestRecoveryCheck()
+            return
+        }
+        hasLoggedFragment = false
+        hasLoggedFragmentFailure = false
+        let origin: ConnectionOrigin
+        if let pendingOrigin, pendingOrigin.id == peripheral.identifier, central === activeCentral,
+           !central.isScanning, state == .connected, ownsPeripheral(peripheral) {
+            origin = pendingOrigin.origin
+        } else {
+            origin = .unattributed
+        }
+        recovery.phase = .idle
+        recovery.resumingRetries = nil
+        pendingOrigin = nil
+        if !acceptsRestoration { clearCancelledCandidate() }
+        let event = state == .connected ? "BLE connected" : "BLE connect callback state=\(state.description())"
+        enqueueLog("\(event) origin=\(origin.rawValue)")
+        super.centralManager(central, didConnect: peripheral)
+        requestRecoveryCheck()
+        scheduleRecoveryCheck()
+    }
+
+    /// Only admitted callbacks may let stock submit its next connection request.
+    private func permitsStockReconnect(on central: CBCentralManager, peripheral: CBPeripheral) -> Bool {
+        guard central.delegate === self else { return false }
+        if cancellingKnownPeripheralID == peripheral.identifier {
+            requestRecoveryCheck()
+            return false
+        }
+        if isCancelledFilteredConnection(on: central, peripheral: peripheral) {
+            finishFilteredCancellation(on: central, peripheral: peripheral)
+            return false
+        }
+        if knownRecovery != nil || discovery?.candidate != nil || !acceptsRestoration {
+            guard ownsPeripheral(peripheral), peripheral.state == .disconnected else { return false }
+        }
+        if connectionDeadlineReached(at: .now) {
+            requestRecoveryCheck()
+            return false
+        }
+        return true
+    }
+
+    override func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard permitsStockReconnect(on: central, peripheral: peripheral) else { return }
+        enqueueLog("BLE connection failed", error: error)
+        // Each recovery attempt has one deadline across the stock failed-connect retries.
+        super.centralManager(central, didFailToConnect: peripheral, error: error)
+        requestRecoveryCheck()
+    }
+
+    override func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard permitsStockReconnect(on: central, peripheral: peripheral) else { return }
+        if discovery?.candidate == nil, knownRecovery == nil { clearPendingConnection() }
+        enqueueLog("BLE disconnected", error: error)
+        super.centralManager(central, didDisconnectPeripheral: peripheral, error: error)
+        requestRecoveryCheck()
+    }
+
+    // MARK: - Libre 2 diagnostics
+
+    private func acceptsProtocolCallback(from peripheral: CBPeripheral) -> Bool {
+        ownsPeripheral(peripheral) && peripheral.state == .connected
+            && cancellingKnownPeripheralID != peripheral.identifier
+            && recovery.cancelledCandidate?.peripheral !== peripheral
     }
 
     func enqueueLog(_ message: String, error: Error? = nil) {
@@ -712,49 +1230,16 @@ final class DirectWatchLibre2DiagnosticTransmitter: CGMLibre2Transmitter {
         DispatchQueue.main.async { [journalLog] in journalLog("Libre 2 \(message)\(result)") }
     }
 
-    override func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        guard canHandleConnectionCallback(peripheral, on: central, isConnect: true) else { return }
-        hasLoggedFragment = false
-        hasLoggedFragmentFailure = false
-        let state = peripheral.state
-        let origin: ConnectionOrigin
-        if let pendingConnection, pendingConnection.id == peripheral.identifier, central === discoveryManager,
-           !central.isScanning, state == .connected, ownsPeripheral(peripheral) {
-            origin = pendingConnection.origin
-        } else {
-            origin = .unattributed
-        }
-        clearConnectionOrigin()
-        let event = state == .connected ? "BLE connected" : "BLE connect callback state=\(state.description())"
-        enqueueLog("\(event) origin=\(origin.rawValue)")
-        super.centralManager(central, didConnect: peripheral)
-    }
-
-    override func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        guard canHandleConnectionCallback(peripheral, on: central, isConnect: false) else { return }
-        // Stock retries a failed connect within the same connection deadline.
-        clearConnectionOrigin()
-        if peripheral.state == .disconnected, ownsPeripheral(peripheral) {
-            recordKnownReconnect(on: central, id: peripheral.identifier)
-        }
-        enqueueLog("BLE connection failed", error: error)
-        super.centralManager(central, didFailToConnect: peripheral, error: error)
-    }
-
-    override func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        guard canHandleDisconnectCallback(peripheral, on: central) else { return }
-        clearConnectionOrigin()
-        enqueueLog("BLE disconnected", error: error)
-        super.centralManager(central, didDisconnectPeripheral: peripheral, error: error)
-    }
-
     override func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard acceptsProtocolCallback(from: peripheral) else { return }
         let found = peripheral.services?.contains { $0.uuid == CBUUID(string: getCBUUID_Service()) } == true
         enqueueLog("BLE services discovered: FDE3=\(found)", error: error)
         super.peripheral(peripheral, didDiscoverServices: error)
     }
 
     override func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        // A queued discovery callback can outlive cancellation and would otherwise submit F001.
+        guard acceptsProtocolCallback(from: peripheral) else { return }
         let foundWrite = service.characteristics?.contains { $0.uuid == writeUUID } == true
         let foundReceive = service.characteristics?.contains { $0.uuid == CBUUID(string: getCBUUID_Receive()) } == true
         enqueueLog("BLE characteristics discovered: F001=\(foundWrite) F002=\(foundReceive)", error: error)
@@ -780,6 +1265,7 @@ final class DirectWatchLibre2DiagnosticTransmitter: CGMLibre2Transmitter {
     }
 
     override func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard acceptsProtocolCallback(from: peripheral) else { return }
         guard characteristic.uuid == CBUUID(string: getCBUUID_Receive()) else {
             super.peripheral(peripheral, didUpdateValueFor: characteristic, error: error)
             return

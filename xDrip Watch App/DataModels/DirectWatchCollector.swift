@@ -323,7 +323,7 @@ struct DirectWatchConfiguredRadioRecovery {
     private var retiringSingleLinkGrant = false
     private var singleLinkReset: Task<Bool, Never>?
     private var stalledReconnectCheck: Task<Void, Never>?
-    private var recoveringStalledReconnect = false
+    private var recoveringSingleLinkConnection = false
     private var activeSingleLink: LiveSingleLinkGrant? {
         guard !storageFailed, let grant = liveSingleLinkGrant,
               DirectWatchSingleLinkPolicy.collectingGrantID(onWatch: watchGrant) == grant.id else { return nil }
@@ -655,6 +655,18 @@ struct DirectWatchConfiguredRadioRecovery {
         }
         if let timeoutControl = radio as? any DirectWatchDiscoveryConnectTimeoutConfigurable {
             timeoutControl.setDiscoveryConnectTimeout(testingRuntime.discoveryConnectTimeout(for: id))
+        }
+        if let libre2 = radio as? DirectWatchLibre2Radio {
+            libre2.canAdvanceRecovery = { [weak self, weak libre2] in
+                guard let self, let libre2, let grant = self.resettableSingleLinkGrant else { return false }
+                return grant.id == id && grant.radio === libre2
+            }
+            libre2.onRecoveryReset = { [weak self, weak libre2] reason in
+                Task { [weak self, weak libre2] in
+                    guard let self, let libre2, self.activeSingleLink?.radio === libre2 else { return }
+                    _ = await self.resetSingleLinkBluetoothConnection(for: id, recovery: reason)
+                }
+            }
         }
         var previousConnectionState: DirectWatchSingleLinkConnection.State?
         radio?.onConnectionChange = { [weak self, weak radio] state in
@@ -1102,7 +1114,11 @@ struct DirectWatchConfiguredRadioRecovery {
     func foreground() {
         configuredRadio.foreground()
         log("App active, status=\(status)")
-        scheduleStalledReconnectCheck(trigger: "foreground")
+        if let grant = activeSingleLink, grant.radio is DirectWatchLibre2Radio {
+            Task { [weak self] in await self?.checkSingleLinkBluetooth(for: grant) }
+        } else {
+            scheduleStalledReconnectCheck(trigger: "foreground")
+        }
         if collectionIsEnabled { start() }
         refreshWatchTestingScope()
         testingRuntime.foregroundBLEProbe()
@@ -1120,15 +1136,9 @@ struct DirectWatchConfiguredRadioRecovery {
         defer { flushJournal() }
         log("Bluetooth background task started")
         if !retiringSingleLinkGrant, let grant = activeSingleLink {
-            func isCurrent() -> Bool {
-                !Task.isCancelled && singleLinkReset == nil && !retiringSingleLinkGrant && activeSingleLink?.id == grant.id
-                    && activeSingleLink?.radio === grant.radio
-            }
             log("Bluetooth wake routed to active single-link collection")
             await recoverStalledReconnect(trigger: "Bluetooth wake")
-            guard isCurrent() else { return }
-            await grant.radio.handleBluetoothWake(isCurrent: isCurrent, log: log)
-            guard isCurrent() else { return }
+            guard await checkSingleLinkBluetooth(for: grant) else { return }
             uploadCoordinator.retryPendingUploads()
             sync()
             log("Bluetooth background task completed, single-link collection active")
@@ -1152,6 +1162,17 @@ struct DirectWatchConfiguredRadioRecovery {
         log("Bluetooth background task completed")
     }
 
+    @discardableResult
+    private func checkSingleLinkBluetooth(for grant: LiveSingleLinkGrant) async -> Bool {
+        func isCurrent() -> Bool {
+            !Task.isCancelled && singleLinkReset == nil && !retiringSingleLinkGrant && activeSingleLink?.id == grant.id
+                && activeSingleLink?.radio === grant.radio
+        }
+        guard isCurrent() else { return false }
+        await grant.radio.handleBluetoothWake(isCurrent: isCurrent, log: log)
+        return isCurrent()
+    }
+
     private var resettableSingleLinkGrant: LiveSingleLinkGrant? {
         guard singleLinkReset == nil, !retiringSingleLinkGrant, let grant = activeSingleLink, grant.radio.canReset else { return nil }
         return grant
@@ -1167,8 +1188,8 @@ struct DirectWatchConfiguredRadioRecovery {
     }
 
     private func stalledReconnectCandidate() -> (grant: LiveSingleLinkGrant, peripheralID: UUID, reading: DirectWatchBgReading, deadline: Date)? {
-        guard let grant = resettableSingleLinkGrant, let peripheralID = grant.restart.peripheralID,
-              let reading = lastFreshReading(for: grant),
+        guard let grant = resettableSingleLinkGrant, !(grant.radio is DirectWatchLibre2Radio),
+              let peripheralID = grant.restart.peripheralID, let reading = lastFreshReading(for: grant),
               let deadline = DirectWatchSingleLinkPolicy.stalledReconnectDeadline(
                 isReconnecting: grant.radio.connection.state == .reconnecting, lastFreshReading: reading,
                 attemptedForReadingID: grant.restart.stalledReconnectAttemptedForReadingID
@@ -1208,30 +1229,45 @@ struct DirectWatchConfiguredRadioRecovery {
         liveSingleLinkGrant?.restart = restart
         let overdueSeconds = Int(max(0, -candidate.deadline.timeIntervalSinceNow))
         log("Libre stalled reconnect recovery started, grant=\(grant), trigger=\(trigger), threshold=300s, overdue=\(overdueSeconds)s")
-        recoveringStalledReconnect = true
-        defer { recoveringStalledReconnect = false }
         let restarted = await resetSingleLinkBluetoothConnection(for: candidate.grant.id, reconnectingPeripheralID: candidate.peripheralID)
         log("Libre stalled reconnect recovery \(restarted ? "requested known peripheral reconnect" : "ended before restarting radio"), grant=\(grant), waiting for a fresh Watch reading before another attempt")
         flushJournal()
     }
 
-    func resetSingleLinkBluetoothConnection(for id: DirectWatchPolicyControls.Grant.ID, reconnectingPeripheralID: UUID? = nil) async -> Bool {
+    func resetSingleLinkBluetoothConnection(
+        for id: DirectWatchPolicyControls.Grant.ID, reconnectingPeripheralID: UUID? = nil,
+        recovery: DirectWatchLibre2Radio.RecoveryReset? = nil
+    ) async -> Bool {
         guard let grant = resettableSingleLinkGrant, grant.id == id else { return false }
+        let libre2 = grant.radio as? DirectWatchLibre2Radio
+        guard recovery == nil || libre2 != nil else { return false }
+        let isManual = reconnectingPeripheralID == nil && recovery == nil
         let reset = Task {
             await DirectWatchSingleLinkPolicy.resetWatchConnection(
                 id, current: { self.watchGrant },
                 // Return fences the saved phase before joining this task. Revocation detaches first.
-                hasCurrentRadio: { self.activeSingleLink?.radio === grant.radio },
-                prepare: { await grant.radio.prepareForReset(reconnectingPeripheralID: reconnectingPeripheralID) },
-                startDiscovery: { grant.radio.startAfterReset(reconnectingPeripheralID: reconnectingPeripheralID) }
+                hasCurrentRadio: { !self.retiringSingleLinkGrant && self.activeSingleLink?.radio === grant.radio },
+                prepare: {
+                    if let recovery, let libre2 { return await libre2.prepareForRecoveryReset(recovery) }
+                    return await grant.radio.prepareForReset(reconnectingPeripheralID: reconnectingPeripheralID)
+                },
+                startDiscovery: {
+                    if let recovery, let libre2 { return libre2.startAfterRecoveryReset(recovery) }
+                    return grant.radio.startAfterReset(reconnectingPeripheralID: reconnectingPeripheralID)
+                }
             )
         }
         singleLinkReset = reset
-        defer { singleLinkReset = nil }
-        if reconnectingPeripheralID == nil { log("Single-link Bluetooth Reset requested") }
+        recoveringSingleLinkConnection = !isManual
+        if isManual { log("Single-link Bluetooth Reset requested") }
         let started = await reset.value
-        if reconnectingPeripheralID == nil {
+        singleLinkReset = nil
+        recoveringSingleLinkConnection = false
+        if isManual {
             log(started ? "Single-link Bluetooth Reset submitted discovery" : "Single-link Bluetooth Reset ended before discovery")
+        } else if let recovery, !started {
+            log("Libre 2 automatic recovery ended before radio replacement")
+            libre2?.recheckRecovery(afterRejectedReset: recovery)
         }
         return started
     }
@@ -1332,7 +1368,7 @@ struct DirectWatchConfiguredRadioRecovery {
     ) {
         // A guarded automatic reset may find that Bluetooth has just recovered. Keep a sample
         // already delivered by the valid radio while its teardown check runs.
-        guard singleLinkReset == nil || recoveringStalledReconnect,
+        guard singleLinkReset == nil || recoveringSingleLinkConnection,
               let activeSingleLink, activeSingleLink.id == grantID, activeSingleLink.radio === radio else {
             log("Single-link reading skipped: grant or radio unavailable")
             return
@@ -1343,7 +1379,8 @@ struct DirectWatchConfiguredRadioRecovery {
         }
         var reading = incoming
         reading.watchAdjustment = activeSingleLink.restart.watchCollectionAdjustment?.result(for: reading)
-        let rearmedRecovery = !reading.isWatchBackfill && activeSingleLink.restart.stalledReconnectAttemptedForReadingID
+        let rearmedRecovery = !(radio is DirectWatchLibre2Radio) && !reading.isWatchBackfill
+            && activeSingleLink.restart.stalledReconnectAttemptedForReadingID
             .map { $0 == lastFreshReading(for: activeSingleLink)?.id } == true
         let saved = storeAndDeliver(reading, collectionSessionId: grantID.generation, alerts: alertSettings,
                                     phoneSyncDisabled: activeSingleLink.settings?.phoneSyncDisabled == true) { [self] in
