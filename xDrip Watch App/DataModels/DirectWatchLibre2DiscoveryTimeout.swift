@@ -96,7 +96,7 @@ extension DirectWatchLibre2DiagnosticTransmitter {
                 break
             case .cancelling(let checks) where state == .disconnected || checks.nextAt == nil:
                 if saved.retries < 2 {
-                    guard state != .disconnected else { return nil }
+                    if saved.retries == 0, state == .disconnected { return nil }
                     return .reconnectKnownPeripheral(attempt: saved.attempt, retries: saved.retries + 1)
                 }
             default:

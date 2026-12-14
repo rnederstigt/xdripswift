@@ -944,7 +944,7 @@ final class DirectWatchLibre2DiagnosticTransmitter: CGMLibre2Transmitter {
             var saved = current
             saved.phase = .cancelling(checks)
             recovery.phase = .saved(saved)
-        case .cancelling where current.retries < 2:
+        case .cancelling where current.retries == 0:
             trackKnownConnection(current.peripheralID, retries: current.retries + 1)
             super.reconnectAfterDisconnect(central)
             enqueueLog("BLE known-peripheral request submitted on existing manager")
