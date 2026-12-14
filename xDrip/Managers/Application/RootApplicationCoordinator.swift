@@ -1256,6 +1256,7 @@ import AppIntents
             }
             
             let isLibre3 = transmitterType == .Libre3
+            let isLibre2WatchImport = transmitterType == .Libre2 && watchImportSource != nil
             let allowsSharedCollection = !isLibre3 && transmitterType != .Libre2
             let coalescesOverlappingReadings = cgmTransmitter is CGMG5Transmitter || cgmTransmitter is CGMG7Transmitter
                 || (watchImportSource != nil && watchImportOverlap != nil)
@@ -1308,16 +1309,16 @@ import AppIntents
                     collectionProvenanceChanged = true
                 }
                 
-                // Libre 3 reports live and historical samples explicitly at a one-minute cadence.
-                // Keep the five-minute slot fallback for transmitters that use it.
+                // A fresh Watch reading can reach the iPhone later than a newer reading sent through application context.
+                let fillsEarlierWatchSlot = isLibre2WatchImport && glucose.timeStamp < timeStampLastBgReading
                 let isHistoricalGapFill = !existingReadingInSameSlot
-                    && glucose.fillsHistoricalGap(for: transmitterType, slotCutoff: checktimestamp)
+                    && (fillsEarlierWatchSlot || glucose.fillsHistoricalGap(for: transmitterType, slotCutoff: checktimestamp))
                 
                 // timestamp of glucose being processed must be higher (ie more recent) than checktimestamp except if it's the last one (ie the first in the array), because there we don't care if it's less than 5 minutes different with the last but one
                 // adding 10 seconds to timeStampLastBgReading to handle case of G7, with backfills, because the array contains two times the same reading with a timestamp difference of a few seconds
-                // Libre 3 retains each minute. Native Dexcom collectors share one cycle.
+                // Libre 3 and verified Libre 2 Watch imports retain each minute. Native Dexcom collectors share one cycle.
                 let shouldInsertReading: Bool
-                if isLibre3 {
+                if isLibre3 || isLibre2WatchImport {
                     shouldInsertReading = !existingReadingInSameSlot
                 } else {
                     shouldInsertReading = !duplicateReading && (glucose.timeStamp > checktimestamp || ((index == 0) && (glucose.timeStamp > timeStampLastBgReading.addingTimeInterval(10))) || isHistoricalGapFill)

@@ -1688,7 +1688,7 @@ struct DirectWatchConfiguredRadioRecovery {
     /// pending identities merely because their configuration is temporarily unavailable.
     private func pendingBatch() -> (count: Int, payload: [String: Any])? {
         let pendingIDs = self.pendingIDs
-        let current = isConfigured ? Array(currentReadings().filter { pendingIDs.contains($0.id) }) : []
+        let current = Array(currentReadings().filter { pendingIDs.contains($0.id) })
         let pending = current.isEmpty ? readings.filter { pendingIDs.contains($0.id) } : current
         let batch = pending.suffix(ConstantsDirectWatch.maximumSyncBatchReadings)
         guard !batch.isEmpty, let data = DirectWatchBgReading.encodeSyncBatch(batch) else { return nil }
